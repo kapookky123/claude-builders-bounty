@@ -1,0 +1,139 @@
+{
+  "name": "Weekly Dev Summary (GitHub + Claude)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [ { "field": "weeks", "triggerAtDay": [5], "triggerAtHour": 17 } ] }
+      },
+      "id": "trigger-weekly",
+      "name": "Weekly Cron (Fri 17:00)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300]
+    },
+    {
+      "parameters": {
+        "assignments": { "assignments": [
+          { "id": "a1", "name": "repo", "value": "sindresorhus/slugify", "type": "string" },
+          { "id": "a2", "name": "language", "value": "EN", "type": "string" },
+          { "id": "a3", "name": "discord_webhook_url", "value": "={{ $env.DISCORD_WEBHOOK_URL }}", "type": "string" },
+          { "id": "a4", "name": "since", "value": "={{ new Date(Date.now() - 7*24*60*60*1000).toISOString() }}", "type": "string" }
+        ] },
+        "options": {}
+      },
+      "id": "config",
+      "name": "Config (repo / language / channel)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.github.com/repos/{{ $json.repo }}/commits?since={{ $json.since }}&per_page=100",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "Authorization", "value": "=Bearer {{ $env.GITHUB_TOKEN }}" },
+          { "name": "User-Agent", "value": "n8n-weekly-dev-summary" },
+          { "name": "Accept", "value": "application/vnd.github+json" }
+        ] },
+        "options": {}
+      },
+      "id": "gh-commits",
+      "name": "GitHub: Commits",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 180]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.github.com/repos/{{ $('Config (repo / language / channel)').item.json.repo }}/issues?state=closed&since={{ $('Config (repo / language / channel)').item.json.since }}&per_page=100",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "Authorization", "value": "=Bearer {{ $env.GITHUB_TOKEN }}" },
+          { "name": "User-Agent", "value": "n8n-weekly-dev-summary" },
+          { "name": "Accept", "value": "application/vnd.github+json" }
+        ] },
+        "options": {}
+      },
+      "id": "gh-issues",
+      "name": "GitHub: Closed Issues",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.github.com/repos/{{ $('Config (repo / language / channel)').item.json.repo }}/pulls?state=closed&sort=updated&direction=desc&per_page=100",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "Authorization", "value": "=Bearer {{ $env.GITHUB_TOKEN }}" },
+          { "name": "User-Agent", "value": "n8n-weekly-dev-summary" },
+          { "name": "Accept", "value": "application/vnd.github+json" }
+        ] },
+        "options": {}
+      },
+      "id": "gh-prs",
+      "name": "GitHub: Merged PRs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Config (repo / language / channel)').first().json;\nconst since = new Date(cfg.since);\nconst commits = $('GitHub: Commits').all().map(i => i.json).filter(Boolean);\nconst issuesRaw = $('GitHub: Closed Issues').all().map(i => i.json).filter(x => x && !x.pull_request);\nconst prs = $('GitHub: Merged PRs').all().map(i => i.json).filter(x => x && x.merged_at && new Date(x.merged_at) >= since);\nconst commitLines = commits.slice(0, 40).map(c => `- ${(c.commit?.message || '').split('\\n')[0]}`).join('\\n');\nconst issueLines = issuesRaw.slice(0, 30).map(i => `- #${i.number} ${i.title}`).join('\\n');\nconst prLines = prs.slice(0, 30).map(p => `- #${p.number} ${p.title}`).join('\\n');\nconst langInstr = cfg.language === 'FR' ? 'Write the summary in French.' : 'Write the summary in English.';\nconst prompt = `You are a developer-relations writer. Using the raw GitHub activity below for ${cfg.repo} over the last 7 days, write a concise, upbeat narrative weekly summary (120-200 words) with a short headline, then 3-6 bullet highlights. ${langInstr}\\n\\nCOMMITS (${commits.length}):\\n${commitLines || '- none'}\\n\\nCLOSED ISSUES (${issuesRaw.length}):\\n${issueLines || '- none'}\\n\\nMERGED PRs (${prs.length}):\\n${prLines || '- none'}`;\nreturn [{ json: { repo: cfg.repo, language: cfg.language, discord_webhook_url: cfg.discord_webhook_url, counts: { commits: commits.length, issues: issuesRaw.length, prs: prs.length }, prompt } }];"
+      },
+      "id": "aggregate",
+      "name": "Aggregate + Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+          { "name": "anthropic-version", "value": "2023-06-01" },
+          { "name": "content-type", "value": "application/json" }
+        ] },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 1024,\n  \"messages\": [ { \"role\": \"user\", \"content\": {{ JSON.stringify($json.prompt) }} } ]\n}",
+        "options": {}
+      },
+      "id": "claude",
+      "name": "Claude: Narrative Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Aggregate + Build Prompt').item.json.discord_webhook_url }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"content\": {{ JSON.stringify('**Weekly Dev Summary — ' + $('Aggregate + Build Prompt').item.json.repo + '**\\n' + ($json.content ? $json.content[0].text : 'No summary generated')) }}\n}",
+        "options": {}
+      },
+      "id": "discord",
+      "name": "Deliver: Discord Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1540, 300]
+    }
+  ],
+  "connections": {
+    "Weekly Cron (Fri 17:00)": { "main": [[{ "node": "Config (repo / language / channel)", "type": "main", "index": 0 }]] },
+    "Config (repo / language / channel)": { "main": [[{ "node": "GitHub: Commits", "type": "main", "index": 0 }]] },
+    "GitHub: Commits": { "main": [[{ "node": "GitHub: Closed Issues", "type": "main", "index": 0 }]] },
+    "GitHub: Closed Issues": { "main": [[{ "node": "GitHub: Merged PRs", "type": "main", "index": 0 }]] },
+    "GitHub: Merged PRs": { "main": [[{ "node": "Aggregate + Build Prompt", "type": "main", "index": 0 }]] },
+    "Aggregate + Build Prompt": { "main": [[{ "node": "Claude: Narrative Summary", "type": "main", "index": 0 }]] },
+    "Claude: Narrative Summary": { "main": [[{ "node": "Deliver: Discord Webhook", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "meta": { "description": "Weekly narrative summary of a GitHub repo's activity, generated by Claude and delivered to Discord. Configure repo/language/channel in the Config node; set GITHUB_TOKEN, ANTHROPIC_API_KEY, DISCORD_WEBHOOK_URL as n8n environment variables." }
+}
